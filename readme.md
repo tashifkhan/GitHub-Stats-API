@@ -316,6 +316,18 @@ To run this project locally, follow these steps:
 
 The application will be available at `http://localhost:8989`.
 
+## Docs pages
+
+The service serves these pages on [github-stats.tashif.codes](https://github-stats.tashif.codes/):
+
+- `/`: endpoints, parameters, example responses, the README card, rate limits and caching
+- `/playground`: run any endpoint in the browser
+- `/docs`, `/redoc` and `/openapi.json`: generated from the code, and marked `noindex`
+- `/robots.txt`, `/sitemap.xml` and `/llms.txt`: for crawlers and language models
+
+Edit the text in `routes/docs.py`. `routes/docs_shared.py`, `routes/docs_assets.py` and
+`tests/test_docs_seo.py` are byte-identical in every stats API repository.
+
 ## Contributing
 
 1. Fork the repository
