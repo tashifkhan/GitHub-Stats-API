@@ -68,10 +68,10 @@ def _app(*, budget: bool = False) -> FastAPI:
 def _patch_store(monkeypatch, *, cached=None):
     stored, ttls = {}, {}
     if cached is not None:
-        reads = AsyncMock(return_value=cached)
+        reads = AsyncMock(return_value=[cached, None])
     else:
-        async def read(key):
-            return stored.get(key)
+        async def read(keys):
+            return [stored.get(key) for key in keys]
         reads = AsyncMock(side_effect=read)
 
     async def write(key, value, ttl):
@@ -85,9 +85,9 @@ def _patch_store(monkeypatch, *, cached=None):
 
     limiter = AsyncMock(side_effect=allowed)
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", reads)
+    monkeypatch.setattr(middleware, "get_json_many", reads)
     monkeypatch.setattr(middleware, "set_json", writes)
-    monkeypatch.setattr(middleware, "check_rate_limit", limiter)
+    monkeypatch.setattr(middleware, "check_rate_limits", limiter)
     return stored, ttls, reads, writes, limiter
 
 
@@ -192,7 +192,7 @@ def test_real_404_negative_hit_and_error_svg_are_no_store(monkeypatch):
     for response in (not_found, negative, svg):
         assert response.headers.get_list("cache-control") == ["no-store"]
         assert response.headers.get_list("cdn-cache-control") == ["no-store"]
-    assert not any(key.startswith("cache:v4:") for key in stored)
+    assert not any(key.startswith("cache:v5:") for key in stored)
 
 
 def test_rate_limited_response_sets_both_no_store_headers(monkeypatch):
@@ -208,7 +208,7 @@ def test_rate_limited_response_sets_both_no_store_headers(monkeypatch):
             reset_at=1,
         )
 
-    monkeypatch.setattr(middleware, "check_rate_limit", AsyncMock(side_effect=denied))
+    monkeypatch.setattr(middleware, "check_rate_limits", AsyncMock(side_effect=denied))
     with TestClient(_app()) as client:
         response = client.get("/alice/stats")
 
@@ -324,7 +324,7 @@ def test_static_and_playground_are_real_handles(monkeypatch):
     assert static.status_code == 200
     assert playground.status_code == 200
     assert len(ttls) == 2
-    buckets = [call.args[0] for call in limiter.await_args_list]
+    buckets = [key for call in limiter.await_args_list for key, _limit, _label in call.args[0]]
     assert "handle:github:static" in buckets
     assert "handle:github:playground" in buckets
 
@@ -353,7 +353,7 @@ def test_oversized_query_value_is_not_stored(monkeypatch):
         assert response.headers.get_list("cdn-cache-control") == ["no-store"]
     reads.assert_not_awaited()
     writes.assert_not_awaited()
-    assert limiter.await_count == 4
+    assert limiter.await_count == 2
 
 
 def test_request_budget_replaces_both_cache_headers_on_meta():

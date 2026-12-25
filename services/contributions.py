@@ -57,6 +57,30 @@ async def build_contribution_graph_query(user: str, year: int) -> str:
     """
 
 
+# Years per GraphQL request. One request for every year is slow on busy accounts,
+# and one per year spends a call on each.
+YEARS_PER_QUERY = 5
+
+
+def _years_query(user: str, years: List[int]) -> str:
+    fields = """contributionYears
+                contributionCalendar { weeks { contributionDays { contributionCount date } } }"""
+    collections = "\n".join(
+        f'''            y{year}: contributionsCollection(from: "{year}-01-01T00:00:00Z", to: "{year}-12-31T23:59:59Z") {{
+                {fields}
+            }}'''
+        for year in years
+    )
+    return f'''
+    query {{
+        user(login: "{user}") {{
+            createdAt
+{collections}
+        }}
+    }}
+    '''
+
+
 async def _execute_graphql_query_with_client(
     client: httpx.AsyncClient, query: str, token: str
 ) -> httpx.Response:
@@ -81,7 +105,11 @@ async def get_contribution_graphs(
             await _execute_graphql_query_with_client(client, query, token)
         ).json()
 
-        if not initial_response.get("data", {}).get("user"):
+        if not (initial_response.get("data") or {}).get("user"):
+            errors = initial_response.get("errors") or []
+            if any(error.get("type") != "NOT_FOUND" for error in errors) or "data" not in initial_response:
+                # A rate limit or outage must not be cached as an unknown user.
+                raise HTTPException(status_code=502, detail="GitHub API error")
             raise HTTPException(status_code=404, detail="User not found or API error")
 
         user_created_date = initial_response["data"]["user"]["createdAt"]
@@ -89,18 +117,41 @@ async def get_contribution_graphs(
         minimum_year = max(starting_year or user_created_year, 2005)
         years = list(range(minimum_year, current_year + 1))
 
+        # The first response already holds the current year.
+        results = {current_year: initial_response} if current_year in years else {}
+        past = [year for year in years if year != current_year]
         semaphore = asyncio.Semaphore(6)
 
-        async def fetch_year(year: int):
-            year_query = await build_contribution_graph_query(username, year)
+        async def fetch(query: str) -> Dict:
             async with semaphore:
-                year_response = await _execute_graphql_query_with_client(
-                    client, year_query, token
-                )
-            return year, year_response.json()
+                response = await _execute_graphql_query_with_client(client, query, token)
+            return response.json()
 
-        year_results = await asyncio.gather(*(fetch_year(year) for year in years))
-        return {year: data for year, data in sorted(year_results, key=lambda x: x[0])}
+        async def fetch_years(chunk: List[int]) -> Dict[int, Dict]:
+            payload = await fetch(_years_query(username, chunk))
+            user = (payload.get("data") or {}).get("user") or {}
+            if payload.get("errors") or any(not user.get(f"y{year}") for year in chunk):
+                # One bad year fails the whole query, so ask for them one by one.
+                singles = await asyncio.gather(
+                    *(build_contribution_graph_query(username, year) for year in chunk)
+                )
+                return dict(zip(chunk, await asyncio.gather(*(fetch(q) for q in singles))))
+            return {
+                year: {
+                    "data": {
+                        "user": {
+                            "createdAt": user.get("createdAt"),
+                            "contributionsCollection": user[f"y{year}"],
+                        }
+                    }
+                }
+                for year in chunk
+            }
+
+        chunks = [past[i : i + YEARS_PER_QUERY] for i in range(0, len(past), YEARS_PER_QUERY)]
+        for part in await asyncio.gather(*(fetch_years(chunk) for chunk in chunks)):
+            results.update(part)
+        return dict(sorted(results.items()))
 
 
 def calculate_total_commits(contribution_data: Dict) -> int:
