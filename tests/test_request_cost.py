@@ -110,7 +110,11 @@ def test_a_served_file_skips_the_store(store):
 
 
 @pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
-def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
+def test_dotted_handles_are_looked_up_cached_and_limited(store, monkeypatch, handle):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
     served = []
     with TestClient(_app(served)) as client:
         summary = client.get(f"/{handle}")
@@ -120,7 +124,13 @@ def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
         assert summary.headers["x-cache"] == "MISS"
         assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
         assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
-    assert served == [handle, handle]
+        assert served == [handle, handle]
+
+        async def refused(*args):
+            return [0, 30, 1]
+
+        store.eval = refused
+        assert client.get(f"/{handle}/other").status_code == 429
 
 
 def test_store_calls_per_hit_and_miss(store, monkeypatch):
@@ -294,6 +304,76 @@ def test_only_a_missing_user_is_a_404(monkeypatch, answer, status):
     with pytest.raises(HTTPException) as error:
         asyncio.run(contributions.get_contribution_graphs("alice", "token"))
     assert error.value.status_code == status
+
+
+@pytest.mark.parametrize("status, payload", [
+    (401, {"message": "Bad credentials"}),
+    (403, {"message": "Forbidden"}),
+    (200, {"data": None, "errors": [{"type": "RATE_LIMITED"}]}),
+])
+def test_a_refused_batch_is_not_retried_year_by_year(monkeypatch, status, payload):
+    contributions, queries = _graphql(
+        monkeypatch, lambda query: (payload, status) if _is_batch(query) else _reply(query)
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(contributions.get_contribution_graphs("alice", "token"))
+    assert error.value.status_code == 502
+    assert sum(not _is_batch(query) for query in queries) == 1
+
+
+def test_an_error_on_one_year_keeps_the_others(monkeypatch):
+    def reply(query):
+        payload = _reply(query)
+        if " y2016:" in query:
+            payload["errors"] = [{"type": "TIMEOUT", "path": ["user", "y2016", "contributionCalendar"]}]
+        return payload
+
+    contributions, queries = _graphql(monkeypatch, reply)
+    asyncio.run(contributions.get_contribution_graphs("alice", "token"))
+    assert sum("2016-01-01" in query and not _is_batch(query) for query in queries) == 1
+    assert sum(not _is_batch(query) for query in queries) == 2
+
+
+def _real_app_store(monkeypatch):
+    """One Redis that runs the scripts, shared by consecutive requests to the real app."""
+    from core import source
+
+    server = fakeredis.FakeServer()
+    monkeypatch.setattr(cache, "get_redis", lambda: fakeredis.FakeAsyncRedis(server=server, decode_responses=True))
+    monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
+    monkeypatch.setattr(source, "redis_enabled", lambda: True)
+    return fakeredis.FakeRedis(server=server, decode_responses=True)
+
+
+def _bad_weeks(weeks):
+    collection = {"contributionYears": [2015], "contributionCalendar": {"weeks": weeks}}
+    return {"data": {"user": {"createdAt": "2015-05-05T00:00:00Z", "contributionsCollection": collection}}}
+
+
+@pytest.mark.parametrize("answer", [
+    {"data": {"user": {}}},
+    {"data": {"user": None}},
+    {"data": {"user": {"createdAt": None}}},
+    _bad_weeks([]),
+    _bad_weeks([{}]),
+    _bad_weeks([{"contributionDays": [{"date": "2015-01-01"}]}]),
+    {**_bad_weeks([{}]), "errors": [{"type": "TIMEOUT"}]},
+])
+def test_a_malformed_answer_is_never_stored(monkeypatch, answer):
+    from main import app
+    from routes.dependencies import get_github_token
+
+    redis = _real_app_store(monkeypatch)
+    _graphql(monkeypatch, lambda query: answer)
+    monkeypatch.setitem(app.dependency_overrides, get_github_token, lambda: "token")
+    with TestClient(app) as client:
+        for _ in range(2):
+            response = client.get("/alice/heatmap")
+            assert response.status_code == 502
+            assert response.headers["x-cache"] == "MISS"
+            assert response.headers["cache-control"] == "no-store"
+    assert redis.keys("cache:*") == [] and redis.keys("invalid:*") == []
 
 
 def test_every_excluded_value_is_part_of_the_cache_key():
