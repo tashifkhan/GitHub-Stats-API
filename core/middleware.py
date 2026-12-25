@@ -124,11 +124,12 @@ def _query_params(request: Request) -> dict[str, str]:
 
 
 def _query_pairs(request: Request) -> list[tuple[str, str]]:
-    """Sorted key pairs. ``excluded`` is a list on the route, so keep every value."""
-    pairs = {(key, value) for key, value in _query_params(request).items() if key != "excluded"}
+    """Sorted key pairs. ``excluded`` is a list on the route, and the response echoes
+    it, so keep every value in the order it came."""
+    pairs = sorted(item for item in _query_params(request).items() if item[0] != "excluded")
     if "excluded" in _allowed_query_params(request.url.path):
-        pairs.update(("excluded", value) for value in request.query_params.getlist("excluded"))
-    return sorted(pairs)
+        pairs += [("excluded", value) for value in request.query_params.getlist("excluded")]
+    return pairs
 
 
 def _query_values_bounded(request: Request) -> bool:
