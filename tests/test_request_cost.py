@@ -347,8 +347,16 @@ def _real_app_store(monkeypatch):
 
 
 def _bad_weeks(weeks):
-    collection = {"contributionYears": [2015], "contributionCalendar": {"weeks": weeks}}
-    return {"data": {"user": {"createdAt": "2015-05-05T00:00:00Z", "contributionsCollection": collection}}}
+    # Created this year, so there is one request plus one retry and no batch that
+    # could fail for another reason.
+    from datetime import datetime
+
+    collection = {"contributionYears": [], "contributionCalendar": {"weeks": weeks}}
+    return {"data": {"user": {"createdAt": f"{datetime.now().year}-01-01T00:00:00Z", "contributionsCollection": collection}}}
+
+
+def _week(date="2015-01-01", count=1):
+    return {"contributionDays": [{"date": date, "contributionCount": count}]}
 
 
 @pytest.mark.parametrize("answer", [
@@ -358,6 +366,10 @@ def _bad_weeks(weeks):
     _bad_weeks([]),
     _bad_weeks([{}]),
     _bad_weeks([{"contributionDays": [{"date": "2015-01-01"}]}]),
+    _bad_weeks([_week(), {"contributionDays": []}]),
+    _bad_weeks([_week(count=-1)]),
+    _bad_weeks([_week(count=True)]),
+    _bad_weeks([_week(date="oops")]),
     {**_bad_weeks([{}]), "errors": [{"type": "TIMEOUT"}]},
 ])
 def test_a_malformed_answer_is_never_stored(monkeypatch, answer):
@@ -374,6 +386,18 @@ def test_a_malformed_answer_is_never_stored(monkeypatch, answer):
             assert response.headers["x-cache"] == "MISS"
             assert response.headers["cache-control"] == "no-store"
     assert redis.keys("cache:*") == [] and redis.keys("invalid:*") == []
+
+
+def test_a_day_without_contributions_is_valid(monkeypatch):
+    from main import app
+    from routes.dependencies import get_github_token
+
+    _real_app_store(monkeypatch)
+    _graphql(monkeypatch, lambda query: _bad_weeks([_week(count=0)]))
+    monkeypatch.setitem(app.dependency_overrides, get_github_token, lambda: "token")
+    with TestClient(app) as client:
+        assert client.get("/alice/heatmap").status_code == 200
+        assert client.get("/alice/heatmap").headers["x-cache"] == "HIT"
 
 
 def test_every_excluded_value_is_part_of_the_cache_key():

@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from datetime import datetime
+from datetime import date, datetime
 import re
 from typing import Dict, List, Optional, cast
 
@@ -138,13 +138,18 @@ def _collection(payload: Dict, field: str) -> Optional[Dict]:
     try:
         collection = (_user(payload) or {})[field]
         weeks = collection["contributionCalendar"]["weeks"]
-        days = [day for week in weeks for day in week["contributionDays"]]
-        complete = bool(days) and all(
-            isinstance(day["date"], str) and isinstance(day["contributionCount"], int) for day in days
+        complete = isinstance(weeks, list) and bool(weeks) and all(
+            week["contributionDays"] and all(map(_valid_day, week["contributionDays"])) for week in weeks
         )
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):
         return None
     return collection if complete else None
+
+
+def _valid_day(day: Dict) -> bool:
+    date.fromisoformat(day["date"])
+    count = day["contributionCount"]
+    return type(count) is int and count >= 0  # type(), because True is an int too
 
 
 def _missing_user(payload: Dict) -> bool:
