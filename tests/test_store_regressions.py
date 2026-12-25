@@ -30,7 +30,7 @@ class StoreRegressionTests(unittest.IsolatedAsyncioTestCase):
         client = RedisPySignature()
         with mock.patch.object(cache, "get_redis", return_value=client), \
              mock.patch.object(source_module, "redis_enabled", return_value=True), \
-             mock.patch.object(source_module, "set_json", mock.AsyncMock()):
+             mock.patch.object(source_module, "set_json_if_newer", mock.AsyncMock()):
             async def produce():
                 return {"ok": True}
             self.assertEqual(await source_module.source("lease-test", produce), {"ok": True})
