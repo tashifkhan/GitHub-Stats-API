@@ -14,5 +14,6 @@ async def get_summary(
     username: str = Path(..., description="GitHub username"),
     analytics_service: AnalyticsService = Depends(get_analytics_service),
 ):
-    card = await canonical_mapper.build_card(username, analytics_service)
-    return make_envelope(username, canonical_mapper.summary_from(card))
+    # Only commits and active days are shown, so skip the other card sections.
+    contrib = await analytics_service.get_user_contributions(username, None)
+    return make_envelope(username, canonical_mapper.summary_from_contributions(contrib))
