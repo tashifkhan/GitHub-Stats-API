@@ -104,8 +104,8 @@ def test_language_defaults_and_precision_match_across_live_routes(monkeypatch, p
         async def get_user_stars(self, username):
             return None
 
-    async def get_cache(key):
-        return stored.get(key)
+    async def get_cache(keys):
+        return [stored.get(key) for key in keys]
 
     async def set_cache(key, value, ttl):
         stored[key] = value
@@ -114,9 +114,9 @@ def test_language_defaults_and_precision_match_across_live_routes(monkeypatch, p
         return RateLimitResult(allowed=True)
 
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", get_cache)
+    monkeypatch.setattr(middleware, "get_json_many", get_cache)
     monkeypatch.setattr(middleware, "set_json", set_cache)
-    monkeypatch.setattr(middleware, "check_rate_limit", allowed)
+    monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     app = FastAPI()
     app.include_router(analytics_router)
     app.dependency_overrides[get_analytics_service] = Service
@@ -161,8 +161,8 @@ def test_incomplete_language_svg_sets_both_no_store_headers(monkeypatch, status)
         async def get_user_stars(self, username):
             return None
 
-    async def get_cache(key):
-        return None
+    async def get_cache(keys):
+        return [None] * len(keys)
 
     async def set_cache(key, value, ttl):
         stored[key] = ttl
@@ -171,9 +171,9 @@ def test_incomplete_language_svg_sets_both_no_store_headers(monkeypatch, status)
         return RateLimitResult(allowed=True)
 
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", get_cache)
+    monkeypatch.setattr(middleware, "get_json_many", get_cache)
     monkeypatch.setattr(middleware, "set_json", set_cache)
-    monkeypatch.setattr(middleware, "check_rate_limit", allowed)
+    monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     app = FastAPI()
     app.include_router(analytics_router)
     app.dependency_overrides[get_analytics_service] = Service

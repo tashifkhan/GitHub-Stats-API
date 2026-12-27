@@ -167,6 +167,13 @@ def summary_from(card: Card) -> Summary:
     )
 
 
+def summary_from_contributions(contrib: Dict[str, Any]) -> Summary:
+    active_days = {
+        day for day, count in _iter_days(contrib.get("contributions")) if day and count > 0
+    }
+    return Summary(totalSolved=contrib.get("totalCommits") or 0, totalActiveDays=len(active_days))
+
+
 async def build_card(username: str, analytics_service) -> Card:
     import asyncio
     user, social_accounts, stats, pr_count, issue_count, review_count, achievements = await asyncio.gather(

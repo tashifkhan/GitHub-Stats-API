@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, Path, Query
 
-from models.canonical import make_envelope
+from models.canonical import envelope_response, make_envelope
 from routes.dependencies import get_analytics_service
 from services import canonical_mapper
 from services.analytics_service import AnalyticsService
@@ -28,4 +28,4 @@ async def get_heatmap(
     # keys are the authoritative availableYears list.
     years = sorted((int(y) for y in contributions.keys()), reverse=True)
     data = window_heatmap(data, view, year, available_years=years or None)
-    return make_envelope(username, data)
+    return envelope_response(make_envelope(username, data))
