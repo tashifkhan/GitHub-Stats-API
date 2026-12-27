@@ -6,6 +6,7 @@ load_dotenv()
 from fastapi import FastAPI
 from core.analytics import AnalyticsMiddleware
 from core.middleware import CacheRateLimitMiddleware
+from routes.docs_shared import add_docs_headers
 
 app = FastAPI(
     title="GitHub Analytics API",
@@ -55,6 +56,7 @@ from routes import (
     # api_router,
 )
 
+add_docs_headers(app)
 app.include_router(docs_router, tags=["Documentation"])
 app.include_router(profile_router)
 app.include_router(heatmap_router)
