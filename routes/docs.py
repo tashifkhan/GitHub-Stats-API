@@ -7,6 +7,7 @@ Only values that differ per service belong here. Rendering and routes live in
 from core.cache_control import BROWSER_MAX_AGE_SECONDS, CDN_MAX_AGE_SECONDS
 from core.config import cache_rate_limit_settings as limits
 from routes.docs_shared import (
+    THEME,
     Endpoint,
     Limits,
     Param,
@@ -14,14 +15,27 @@ from routes.docs_shared import (
     build_docs_router,
     heatmap_params,
     render_landing,
-    svg_params,
 )
 from services.stats_svg import SVG_CACHE_SECONDS
 
-EXCLUDE = Param("exclude", "string", "Comma-separated languages to leave out.")
-ATTRIBUTED = Param(
-    "attributed", "string", "`true` (default) counts only lines the user wrote. `false` counts whole repositories.", ("true", "false")
+EXCLUDE = Param(
+    "exclude",
+    "string",
+    "Comma-separated languages to leave out. It replaces the default list, which is Markdown, JSON, YAML and XML.",
 )
+EXCLUDED = Param(
+    "excluded",
+    "string, repeatable",
+    "Older form of `exclude` with one language per parameter. It wins when both are set.",
+    playground=False,
+)
+ATTRIBUTED = Param(
+    "attributed",
+    "boolean",
+    "`true` counts only lines the user wrote. `false` counts whole repositories.",
+    default=True,
+)
+INCLUDE_FORKS = Param("include_forks", "boolean", "`true` includes the user's own commits in forks.", default=True)
 
 # Real responses from 26 December 2026, with long lists cut short.
 EXAMPLES = {
@@ -170,6 +184,7 @@ EXAMPLES = {
             "repos": ["libdc", "subsurface"],
         },
     ],
+    "/{username}/profile-views": {"username": "torvalds", "views": 0, "incremented": False},
 }
 
 SITE = Site(
@@ -236,14 +251,14 @@ SITE = Site(
                 "Total commits and lines written per language. The language list is empty until the "
                 "first measurement finishes."
             ),
-            query=(EXCLUDE, ATTRIBUTED),
+            query=(EXCLUDE, EXCLUDED, ATTRIBUTED),
             example=EXAMPLES["/{username}/stats"],
         ),
         Endpoint(
             "/{username}/stats/svg",
             "SVG stats card",
             "Commits, stars, streaks and top languages drawn as an image for a README.",
-            query=svg_params("languages"),
+            query=(THEME, EXCLUDE, EXCLUDED, ATTRIBUTED),
         ),
         Endpoint(
             "/{username}/heatmap",
@@ -265,7 +280,7 @@ SITE = Site(
             "/{username}/pinned",
             "Pinned repositories",
             "Up to six pinned repositories with description, stars, forks and main language.",
-            query=(Param("first", "integer", "How many to return, from 1 to 6. The default is 6."),),
+            query=(Param("first", "integer", "How many to return.", default=6, minimum=1, maximum=6),),
             example=EXAMPLES["/{username}/pinned"],
             envelope=False,
         ),
@@ -283,11 +298,7 @@ SITE = Site(
                 "Share of each language in the user's own commits. Returns 503 while the first "
                 "measurement is still running."
             ),
-            query=(
-                EXCLUDE,
-                ATTRIBUTED,
-                Param("include_forks", "string", "`true` (default) or `false`.", ("true", "false")),
-            ),
+            query=(EXCLUDE, EXCLUDED, ATTRIBUTED, INCLUDE_FORKS),
             envelope=False,
         ),
         Endpoint(
@@ -298,8 +309,8 @@ SITE = Site(
                 "newest releases."
             ),
             query=(
-                Param("full", "boolean", "Pass `true` to add commit counts."),
-                Param("attributed", "string", "`true` (default) adds the user's own share of each repository.", ("true", "false")),
+                Param("full", "boolean", "`true` adds commit counts.", default=False),
+                Param("attributed", "boolean", "`true` adds the user's own share of each repository.", default=True),
             ),
             envelope=False,
         ),
@@ -308,11 +319,11 @@ SITE = Site(
             "Releases of a repository",
             "One page of releases with notes and assets. Follow `releases_page.next` for more.",
             query=(
-                Param("page", "integer", "Page number, starting at 1."),
-                Param("per_page", "integer", "Releases per page, up to 100. The default is 10."),
+                Param("page", "integer", "Page number.", default=1, minimum=1),
+                Param("per_page", "integer", "Releases per page.", default=10, minimum=1, maximum=100),
             ),
             envelope=False,
-            playground=False,
+            solo="It needs a repository name.",
         ),
         Endpoint(
             "/{username}/commits",
@@ -324,7 +335,7 @@ SITE = Site(
             "/{username}/contributions",
             "Contribution calendar",
             "GitHub's raw contribution calendar for each year, next to the heatmap in `data`.",
-            query=(Param("starting_year", "integer", "First year to include. The default is the year the account was created."),),
+            query=(Param("starting_year", "integer", "First year to include. Without it, the calendar starts in the year the account was created."),),
         ),
         Endpoint(
             "/{username}/contributions/breakdown",
@@ -333,8 +344,9 @@ SITE = Site(
                 "Commits, lines added and removed, and languages the user wrote in each repository. A "
                 "call can stop early and report `partial`. Call again to continue."
             ),
+            query=(EXCLUDE, EXCLUDED, INCLUDE_FORKS),
             envelope=False,
-            playground=False,
+            solo="It reads the changes in each commit, which can take several calls.",
         ),
         Endpoint(
             "/{username}/me/pulls",
@@ -363,8 +375,34 @@ SITE = Site(
             "/{username}/star-lists",
             "Star lists",
             "The user's public star lists and the repositories in them.",
-            query=(Param("include_repos", "string", "`true` (default) or `false`.", ("true", "false")),),
+            query=(Param("include_repos", "boolean", "`true` also lists the repositories in each star list.", default=True),),
             envelope=False,
+        ),
+        Endpoint(
+            "/{username}/profile-views",
+            "Profile view counter",
+            (
+                "Adds one to a view counter and returns the new count. Pass `increment=false` to read "
+                "it without counting. The count lives on the server that answers, so it can reset."
+            ),
+            query=(
+                Param(
+                    "increment",
+                    "boolean",
+                    "`false` reads the count without changing it.",
+                    default=True,
+                    start="false",
+                ),
+                Param(
+                    "base",
+                    "integer",
+                    "Replaces the stored count with this number, for moving from another counter.",
+                    playground=False,
+                ),
+            ),
+            example=EXAMPLES["/{username}/profile-views"],
+            envelope=False,
+            solo="A request with `increment=true` changes the counter, so the playground starts with `false`.",
         ),
     ),
 )
