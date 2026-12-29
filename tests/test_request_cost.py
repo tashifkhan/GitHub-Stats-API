@@ -190,15 +190,16 @@ def _graphql(monkeypatch, reply):
     queries = []
 
     class Reply:
-        def __init__(self, payload):
-            self.payload = payload
+        def __init__(self, payload, status_code=200):
+            self.payload, self.status_code = payload, status_code
 
         def json(self):
             return self.payload
 
     async def execute(client, query, token):
         queries.append(query)
-        return Reply(reply(query))
+        answer = reply(query)
+        return Reply(*answer) if isinstance(answer, tuple) else Reply(answer)
 
     monkeypatch.setattr(contributions, "_execute_graphql_query_with_client", execute)
     return contributions, queries
@@ -233,24 +234,63 @@ def test_contribution_years_are_batched_and_none_is_fetched_twice(monkeypatch):
     assert len(queries) == 1 + -(-past // contributions.YEARS_PER_QUERY)
 
 
-def test_a_failed_batch_falls_back_to_single_years(monkeypatch):
+def _is_batch(query):
+    return " y" in query
+
+
+@pytest.mark.parametrize("broken", ["errors", "http", "null year", "missing year"])
+def test_a_failed_batch_falls_back_to_single_years(monkeypatch, broken):
+    from datetime import datetime
+
     def reply(query):
-        if " y2016:" in query:
+        payload = _reply(query)
+        if " y2016:" not in query:
+            return payload
+        if broken == "errors":
             return {"data": None, "errors": [{"type": "TIMEOUT"}]}
-        return _reply(query)
+        if broken == "http":
+            return {"message": "Bad gateway"}, 502
+        if broken == "null year":
+            payload["data"]["user"]["y2016"] = None
+        else:
+            del payload["data"]["user"]["y2016"]
+        return payload
 
-    contributions, _queries = _graphql(monkeypatch, reply)
+    contributions, queries = _graphql(monkeypatch, reply)
     result = asyncio.run(contributions.get_contribution_graphs("alice", "token"))
-    assert contributions.calculate_total_commits(result) == len(result)
+    years = list(range(2015, datetime.now().year + 1))
+    assert list(result) == years
+    assert contributions.calculate_total_commits(result) == len(years)
+    retried = [query for query in queries[1:] if not _is_batch(query)]
+    # Only the years that are missing are asked for again.
+    assert len(retried) == (contributions.YEARS_PER_QUERY if broken in ("errors", "http") else 1)
 
 
-@pytest.mark.parametrize("payload, status", [
+@pytest.mark.parametrize("answer", [
+    ({"message": "Bad credentials"}, 401),
+    {"data": {"user": {"createdAt": "2015-05-05T00:00:00Z", "contributionsCollection": None}},
+     "errors": [{"type": "TIMEOUT"}]},
+    {"data": None},
+])
+def test_a_year_that_stays_missing_is_an_error_not_zero(monkeypatch, answer):
+    contributions, _queries = _graphql(
+        monkeypatch, lambda query: answer if _is_batch(query) or "2016-01-01" in query else _reply(query)
+    )
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(contributions.get_contribution_graphs("alice", "token"))
+    assert error.value.status_code == 502
+
+
+@pytest.mark.parametrize("answer, status", [
     ({"data": {"user": None}, "errors": [{"type": "NOT_FOUND"}]}, 404),
     ({"data": None, "errors": [{"type": "RATE_LIMITED"}]}, 502),
-    ({"message": "Bad credentials"}, 502),
+    ({"data": None}, 502),
+    (({"message": "Bad credentials"}, 401), 502),
+    ({"data": {"user": {"createdAt": "2015-05-05T00:00:00Z", "contributionsCollection": None}},
+      "errors": [{"type": "TIMEOUT"}]}, 502),
 ])
-def test_only_a_missing_user_is_a_404(monkeypatch, payload, status):
-    contributions, _queries = _graphql(monkeypatch, lambda query: payload)
+def test_only_a_missing_user_is_a_404(monkeypatch, answer, status):
+    contributions, _queries = _graphql(monkeypatch, lambda query: answer)
     with pytest.raises(HTTPException) as error:
         asyncio.run(contributions.get_contribution_graphs("alice", "token"))
     assert error.value.status_code == status
@@ -266,7 +306,8 @@ def test_every_excluded_value_is_part_of_the_cache_key():
         }))
 
     assert key(b"excluded=Python&excluded=Go") != key(b"excluded=Go")
-    assert key(b"excluded=Python&excluded=Go") == key(b"excluded=Go&excluded=Python")
+    # The response lists the exclusions in request order.
+    assert key(b"excluded=Python&excluded=Go") != key(b"excluded=Go&excluded=Python")
     assert key(b"utm_source=x") == key(b"")
 
 
