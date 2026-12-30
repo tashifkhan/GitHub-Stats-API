@@ -94,24 +94,80 @@ async def _execute_graphql_query_with_client(
     )
 
 
+class GitHubRefused(HTTPException):
+    """Bad credentials or a rate limit. Asking again would fail the same way."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=502, detail="GitHub API error")
+
+
 async def _graphql(client: httpx.AsyncClient, query: str, token: str) -> Dict:
     """The decoded reply, which may still carry GraphQL errors. Anything else is a 502."""
     try:
         response = await _execute_graphql_query_with_client(client, query, token)
+        if response.status_code in (401, 403, 429):
+            raise GitHubRefused()
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=502, detail="GitHub API error") from exc
     if response.status_code != 200 or not isinstance(payload, dict):
         raise HTTPException(status_code=502, detail="GitHub API error")
+    if any(error.get("type") == "RATE_LIMITED" for error in _errors(payload)):
+        raise GitHubRefused()
     return payload
 
 
+def _errors(payload: Dict) -> List[Dict]:
+    errors = payload.get("errors")
+    return [error for error in errors if isinstance(error, dict)] if isinstance(errors, list) else []
+
+
+def _user(payload: Dict) -> Optional[Dict]:
+    data = payload.get("data")
+    user = data.get("user") if isinstance(data, dict) else None
+    return user if isinstance(user, dict) else None
+
+
 def _collection(payload: Dict, field: str) -> Optional[Dict]:
-    """One year's collection, or None when GitHub left it out."""
-    user = (payload.get("data") or {}).get("user") or {}
-    collection = user.get(field) or {}
-    weeks = (collection.get("contributionCalendar") or {}).get("weeks")
-    return collection if isinstance(weeks, list) else None
+    """One year's collection, or None when any part of it is missing or malformed."""
+    for error in _errors(payload):
+        path = error.get("path") or []
+        # An error without a deeper path covers the whole answer.
+        if len(path) < 2 or path[1] == field:
+            return None
+    try:
+        collection = (_user(payload) or {})[field]
+        weeks = collection["contributionCalendar"]["weeks"]
+        days = [day for week in weeks for day in week["contributionDays"]]
+        complete = bool(days) and all(
+            isinstance(day["date"], str) and isinstance(day["contributionCount"], int) for day in days
+        )
+    except (KeyError, TypeError):
+        return None
+    return collection if complete else None
+
+
+def _missing_user(payload: Dict) -> bool:
+    """True only when GitHub says so. An empty answer is a fault, not a missing user."""
+    data, errors = payload.get("data"), _errors(payload)
+    return (
+        isinstance(data, dict)
+        and "user" in data
+        and data["user"] is None
+        and bool(errors)
+        and all(error.get("type") == "NOT_FOUND" for error in errors)
+    )
+
+
+async def _gather_or_cancel(calls):
+    """Like gather, but a failure leaves no sibling running."""
+    tasks = [asyncio.ensure_future(call) for call in calls]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def get_contribution_graphs(
@@ -124,18 +180,14 @@ async def get_contribution_graphs(
         initial = await _graphql(
             client, await build_contribution_graph_query(username, current_year), token
         )
-        data = initial.get("data")
-        user = data.get("user") if isinstance(data, dict) else None
-        if not user:
-            errors = initial.get("errors") or []
-            confirmed = isinstance(data, dict) and "user" in data
-            if confirmed and all(error.get("type") == "NOT_FOUND" for error in errors):
-                raise HTTPException(status_code=404, detail="User not found or API error")
+        if _missing_user(initial):
+            raise HTTPException(status_code=404, detail="User not found or API error")
+        created = (_user(initial) or {}).get("createdAt")
+        if not isinstance(created, str) or not created[:4].isdigit():
             # A rate limit or outage must not be cached as an unknown user.
             raise HTTPException(status_code=502, detail="GitHub API error")
 
-        created = user["createdAt"]
-        minimum_year = max(starting_year or int(created.split("-")[0]), 2005)
+        minimum_year = max(starting_year or int(created[:4]), 2005)
         years = list(range(minimum_year, current_year + 1))
         semaphore = asyncio.Semaphore(6)
 
@@ -146,6 +198,8 @@ async def get_contribution_graphs(
         async def fetch_batch(chunk: List[int]) -> Dict[int, Optional[Dict]]:
             try:
                 payload = await fetch(_years_query(username, chunk))
+            except GitHubRefused:
+                raise
             except HTTPException:
                 payload = {}
             return {year: _collection(payload, f"y{year}") for year in chunk}
@@ -161,18 +215,12 @@ async def get_contribution_graphs(
         found = {current_year: _collection(initial, "contributionsCollection")}
         past = [year for year in years if year != current_year]
         chunks = [past[i : i + YEARS_PER_QUERY] for i in range(0, len(past), YEARS_PER_QUERY)]
-        for part in await asyncio.gather(*(fetch_batch(chunk) for chunk in chunks)):
+        for part in await _gather_or_cancel(fetch_batch(chunk) for chunk in chunks):
             found.update(part)
 
         # One bad year can fail a whole batch, so ask for the missing ones alone.
         missing = [year for year in years if found.get(year) is None]
-        tasks = [asyncio.ensure_future(fetch_year(year)) for year in missing]
-        try:
-            found.update(zip(missing, await asyncio.gather(*tasks)))
-        finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+        found.update(zip(missing, await _gather_or_cancel(fetch_year(year) for year in missing)))
         return {
             year: {"data": {"user": {"createdAt": created, "contributionsCollection": found[year]}}}
             for year in years
