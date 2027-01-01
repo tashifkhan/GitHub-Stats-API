@@ -668,6 +668,20 @@ def _cache_key(full_name: str, username: str, version_token: str) -> str:
     return f"gh:attr:{CACHE_VERSION}:{full_name}:{username.lower()}:{version_token}"
 
 
+def _name_and_owner(repo: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    owner = repo.get("owner")
+    return repo.get("name"), owner.get("login") if isinstance(owner, dict) else None
+
+
+def _repo_cache_key(repo: Dict[str, Any], username: str) -> Optional[str]:
+    """Where one repo's measurement is stored. A push changes the key."""
+    name, owner = _name_and_owner(repo)
+    if not name or not owner:
+        return None
+    version_token = str(repo.get("pushed_at") or repo.get("updated_at") or "head")
+    return _cache_key(repo.get("full_name") or f"{owner}/{name}", username, version_token)
+
+
 async def analyze_repo_contribution(
     client: httpx.AsyncClient,
     repo: Dict[str, Any],
@@ -679,29 +693,36 @@ async def analyze_repo_contribution(
     cache_only: bool = False,
     progress: Optional[WalkProgress] = None,
     guard: Optional[RateLimitGuard] = None,
+    prefetched: Optional[Dict[str, Any]] = None,
 ) -> Optional[RepoContribution]:
     """Measure what ``username`` personally contributed to a single repository.
 
     Returns the cached measurement when there is one. Otherwise measures the
     repo, unless ``cache_only`` is set or ``deadline`` has expired -- in which
     case it returns ``None`` and the caller treats the repo as unmeasured.
+
+    ``prefetched`` holds cached measurements the caller already read, by key.
     """
     deadline = deadline or Deadline(None)
     progress = progress or WalkProgress()
 
-    name = repo.get("name")
-    owner_payload = repo.get("owner")
-    owner = owner_payload.get("login") if isinstance(owner_payload, dict) else None
-    if not name or not owner:
+    name, owner = _name_and_owner(repo)
+    cache_key = _repo_cache_key(repo, username)
+    if cache_key is None:
         progress.resolved += 1
         return None
 
     full_name = repo.get("full_name") or f"{owner}/{name}"
     is_fork = bool(repo.get("fork"))
-    version_token = str(repo.get("pushed_at") or repo.get("updated_at") or "head")
-    cache_key = _cache_key(full_name, username, version_token)
 
-    cached = await cache.get_json(cache_key)
+    cached = prefetched.get(cache_key) if prefetched is not None else None
+    if not cached and (
+        prefetched is None or not (cache_only or deadline.expired)
+    ):
+        # About to measure, which costs far more than one read, so look again:
+        # the batch read may have failed, or another run may have finished this
+        # repo since.
+        cached = await cache.get_json(cache_key)
     if cached and cached.get("none"):
         # Settled earlier: the user has no commits here at this push.
         progress.resolved += 1
@@ -907,6 +928,10 @@ async def get_user_contributions(
         deadline = Deadline(deadline_seconds, guard)
         repo_slots = asyncio.Semaphore(settings.repo_concurrency)
         progress = WalkProgress()
+        # Read every cached measurement up front. One read per repo took longer
+        # than the whole request for accounts with hundreds of repos.
+        keys = [key for repo in candidates if (key := _repo_cache_key(repo, username))]
+        prefetched = dict(zip(keys, await cache.get_many(keys)))
 
         async def measure(repo: Dict[str, Any]) -> Optional[RepoContribution]:
             async with repo_slots:
@@ -921,6 +946,7 @@ async def get_user_contributions(
                     cache_only=cache_only,
                     progress=progress,
                     guard=guard,
+                    prefetched=prefetched,
                 )
 
         # Candidates are newest-pushed first, so when the deadline cuts the walk

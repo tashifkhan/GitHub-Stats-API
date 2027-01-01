@@ -1,3 +1,4 @@
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -19,6 +20,20 @@ def github_headers(token: str) -> Dict[str, str]:
     return headers
 
 
+# GitHub may refuse bursts from one token, so large accounts are paged a few
+# requests at a time.
+REPOSITORY_PAGE_CONCURRENCY = 6
+
+
+def last_page(response: httpx.Response) -> int:
+    """The last page number in GitHub's ``Link`` header, or 1 without one."""
+    link = response.links.get("last", {}).get("url")
+    try:
+        return int(httpx.URL(link).params.get("page", 1)) if link else 1
+    except (ValueError, httpx.InvalidURL):
+        return 1
+
+
 async def list_user_repositories(
     client: httpx.AsyncClient,
     username: str,
@@ -37,21 +52,25 @@ async def list_user_repositories(
     url = f"{GITHUB_API}/users/{username}/repos"
     repositories: List[Dict[str, Any]] = []
     lowest_remaining: Optional[int] = None
-    page = 1
+    slots = asyncio.Semaphore(REPOSITORY_PAGE_CONCURRENCY)
 
-    while True:
-        response = await client.get(
-            url,
-            params={
-                "per_page": "100",
-                "page": str(page),
-                "sort": sort,
-                "type": repo_type,
-            },
-            headers=github_headers(token),
-        )
+    async def fetch(page: int) -> httpx.Response:
+        async with slots:
+            return await client.get(
+                url,
+                params={
+                    "per_page": "100",
+                    "page": str(page),
+                    "sort": sort,
+                    "type": repo_type,
+                },
+                headers=github_headers(token),
+            )
+
+    def add(response: httpx.Response) -> bool:
+        """Keep one page. True when it was full, so another may follow."""
+        nonlocal lowest_remaining
         raise_for_github_status(response, username)
-
         remaining = rate_limit_remaining(response)
         if remaining is not None:
             lowest_remaining = (
@@ -59,15 +78,30 @@ async def list_user_repositories(
                 if lowest_remaining is None
                 else min(lowest_remaining, remaining)
             )
-
         payload = response.json()
         if not isinstance(payload, list):
-            break
-
+            return False
         repositories.extend(item for item in payload if isinstance(item, dict))
-        if len(payload) < 100:
-            break
+        return len(payload) >= 100
+
+    first = await fetch(1)
+    page = 1
+    more = add(first)
+    last = last_page(first) if more else 1
+    if last > 1:
+        # The first page says how many there are, so the rest need not wait for
+        # each other.
+        responses = await asyncio.gather(
+            *(fetch(number) for number in range(2, last + 1)), return_exceptions=True
+        )
+        for response in responses:
+            if isinstance(response, BaseException):
+                raise response
+            more = add(response)
+        page = last
+    while more:
         page += 1
+        more = add(await fetch(page))
 
     return repositories, lowest_remaining
 
