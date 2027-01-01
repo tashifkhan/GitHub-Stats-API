@@ -7,6 +7,7 @@ import logging
 import os
 import time
 import weakref
+import zlib
 from base64 import b64decode, b64encode
 from typing import Any
 
@@ -215,6 +216,21 @@ async def command(name, *args, **kwargs):
         return None
 
 
+async def get_json_many(keys):
+    """Read several JSON objects with one MGET. Anything else is a miss."""
+    values = await command("mget", keys)
+    if not isinstance(values, list) or len(values) != len(keys):
+        return [None] * len(keys)
+    result = []
+    for value in values:
+        try:
+            payload = json.loads(value) if isinstance(value, (str, bytes)) else value
+        except (ValueError, TypeError):
+            payload = None
+        result.append(payload if isinstance(payload, dict) else None)
+    return result
+
+
 async def get_json(key):
     value = await command("get", key)
     try:
@@ -234,13 +250,35 @@ async def get_many(keys):
     return result
 
 
+# Entries start with their fetch time, so the script can read it without
+# decoding the whole value. ARGV: value, ttl, fetch time.
+SET_IF_NEWER = """
+local head = redis.call('GETRANGE', KEYS[1], 0, 40)
+local at = tonumber(string.match(head, '^{"at":([%d%.]+)'))
+if at and at > tonumber(ARGV[3]) then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+return 1
+"""
+
+
+async def set_json_if_newer(key, entry, ttl_seconds):
+    """Store ``{"at": ..., "data": ...}`` unless a newer entry is there.
+
+    Returns 1 when stored, 0 when a newer entry was kept, None when the store failed.
+    """
+    value = json.dumps({"at": entry["at"], "data": entry["data"]}, separators=(",", ":"))
+    return await command("eval", SET_IF_NEWER, 1, key, value, ttl_seconds, repr(float(entry["at"])))
+
+
 async def set_json(key, value, ttl_seconds):
     return await command("setex", key, ttl_seconds, json.dumps(value, separators=(",", ":")))
 
 
 async def delete_key(key): return await command("delete", key)
-def encode_body(body): return b64encode(body).decode("ascii")
-def decode_body(body): return b64decode(body.encode("ascii"))
+# Level 1 costs no more time than base64 alone and stores a heatmap in a tenth
+# of the space. Changing this format needs a new version in the cache key.
+def encode_body(body): return b64encode(zlib.compress(body, 1)).decode("ascii")
+def decode_body(body): return zlib.decompress(b64decode(body))
 
 
 async def upstash_command(name, *args):

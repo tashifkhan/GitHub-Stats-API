@@ -30,16 +30,16 @@ class StoreRegressionTests(unittest.IsolatedAsyncioTestCase):
         client = RedisPySignature()
         with mock.patch.object(cache, "get_redis", return_value=client), \
              mock.patch.object(source_module, "redis_enabled", return_value=True), \
-             mock.patch.object(source_module, "set_json", mock.AsyncMock()):
+             mock.patch.object(source_module, "set_json_if_newer", mock.AsyncMock()):
             async def produce():
                 return {"ok": True}
             self.assertEqual(await source_module.source("lease-test", produce), {"ok": True})
         self.assertEqual(client.calls[0], {"ex": 10, "px": None, "nx": True})
 
     def test_allowed_request_resets_violations_only_at_window_start(self):
-        allowed_branch = RATE_SCRIPT.split("if count <= tonumber(ARGV[1]) then", 1)[1].split("local violations", 1)[0]
-        self.assertIn("if count == 1 then redis.call('DEL', KEYS[3]) end", allowed_branch)
-        self.assertNotIn("\n redis.call('DEL', KEYS[3])", allowed_branch)
+        first_hit = RATE_SCRIPT.split("if count == 1 then", 1)[1].split(" end\n", 1)[0]
+        assert "redis.call('DEL', strikes)" in first_hit
+        assert RATE_SCRIPT.count("'DEL'") == 1
 
     def test_cors_is_outermost_middleware(self):
         from main import app

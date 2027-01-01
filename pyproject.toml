@@ -14,7 +14,6 @@ dependencies = [
     "redis>=5.2.0",
     "markdown>=3.7",
     "pygments>=2.18.0",
-    "slowapi>=0.1.9",
 ]
 
 [tool.uv]
@@ -25,5 +24,6 @@ pythonpath = ["."]
 
 [dependency-groups]
 dev = [
+    "fakeredis[lua]>=2.26.0",
     "pytest>=8.3.0",
 ]

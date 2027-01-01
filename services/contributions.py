@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from datetime import datetime
+from datetime import date, datetime
 import re
 from typing import Dict, List, Optional, cast
 
@@ -57,6 +57,30 @@ async def build_contribution_graph_query(user: str, year: int) -> str:
     """
 
 
+# Years per GraphQL request. One request for every year is slow on busy accounts,
+# and one per year spends a call on each.
+YEARS_PER_QUERY = 5
+
+
+def _years_query(user: str, years: List[int]) -> str:
+    fields = """contributionYears
+                contributionCalendar { weeks { contributionDays { contributionCount date } } }"""
+    collections = "\n".join(
+        f'''            y{year}: contributionsCollection(from: "{year}-01-01T00:00:00Z", to: "{year}-12-31T23:59:59Z") {{
+                {fields}
+            }}'''
+        for year in years
+    )
+    return f'''
+    query {{
+        user(login: "{user}") {{
+            createdAt
+{collections}
+        }}
+    }}
+    '''
+
+
 async def _execute_graphql_query_with_client(
     client: httpx.AsyncClient, query: str, token: str
 ) -> httpx.Response:
@@ -70,37 +94,142 @@ async def _execute_graphql_query_with_client(
     )
 
 
+class GitHubRefused(HTTPException):
+    """Bad credentials or a rate limit. Asking again would fail the same way."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=502, detail="GitHub API error")
+
+
+async def _graphql(client: httpx.AsyncClient, query: str, token: str) -> Dict:
+    """The decoded reply, which may still carry GraphQL errors. Anything else is a 502."""
+    try:
+        response = await _execute_graphql_query_with_client(client, query, token)
+        if response.status_code in (401, 403, 429):
+            raise GitHubRefused()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="GitHub API error") from exc
+    if response.status_code != 200 or not isinstance(payload, dict):
+        raise HTTPException(status_code=502, detail="GitHub API error")
+    if any(error.get("type") == "RATE_LIMITED" for error in _errors(payload)):
+        raise GitHubRefused()
+    return payload
+
+
+def _errors(payload: Dict) -> List[Dict]:
+    errors = payload.get("errors")
+    return [error for error in errors if isinstance(error, dict)] if isinstance(errors, list) else []
+
+
+def _user(payload: Dict) -> Optional[Dict]:
+    data = payload.get("data")
+    user = data.get("user") if isinstance(data, dict) else None
+    return user if isinstance(user, dict) else None
+
+
+def _collection(payload: Dict, field: str) -> Optional[Dict]:
+    """One year's collection, or None when any part of it is missing or malformed."""
+    for error in _errors(payload):
+        path = error.get("path") or []
+        # An error without a deeper path covers the whole answer.
+        if len(path) < 2 or path[1] == field:
+            return None
+    try:
+        collection = (_user(payload) or {})[field]
+        weeks = collection["contributionCalendar"]["weeks"]
+        complete = isinstance(weeks, list) and bool(weeks) and all(
+            week["contributionDays"] and all(map(_valid_day, week["contributionDays"])) for week in weeks
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return collection if complete else None
+
+
+def _valid_day(day: Dict) -> bool:
+    date.fromisoformat(day["date"])
+    count = day["contributionCount"]
+    return type(count) is int and count >= 0  # type(), because True is an int too
+
+
+def _missing_user(payload: Dict) -> bool:
+    """True only when GitHub says so. An empty answer is a fault, not a missing user."""
+    data, errors = payload.get("data"), _errors(payload)
+    return (
+        isinstance(data, dict)
+        and "user" in data
+        and data["user"] is None
+        and bool(errors)
+        and all(error.get("type") == "NOT_FOUND" for error in errors)
+    )
+
+
+async def _gather_or_cancel(calls):
+    """Like gather, but a failure leaves no sibling running."""
+    tasks = [asyncio.ensure_future(call) for call in calls]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def get_contribution_graphs(
     username: str, token: str, starting_year: Optional[int] = None
 ) -> Dict:
+    """Every year's calendar, or an error. A missing year must not count as zero."""
     current_year = datetime.now().year
 
     async with httpx.AsyncClient(event_hooks=GITHUB_RESPONSE_HOOKS) as client:
-        query = await build_contribution_graph_query(username, current_year)
-        initial_response = (
-            await _execute_graphql_query_with_client(client, query, token)
-        ).json()
-
-        if not initial_response.get("data", {}).get("user"):
+        initial = await _graphql(
+            client, await build_contribution_graph_query(username, current_year), token
+        )
+        if _missing_user(initial):
             raise HTTPException(status_code=404, detail="User not found or API error")
+        created = (_user(initial) or {}).get("createdAt")
+        if not isinstance(created, str) or not created[:4].isdigit():
+            # A rate limit or outage must not be cached as an unknown user.
+            raise HTTPException(status_code=502, detail="GitHub API error")
 
-        user_created_date = initial_response["data"]["user"]["createdAt"]
-        user_created_year = int(user_created_date.split("-")[0])
-        minimum_year = max(starting_year or user_created_year, 2005)
+        minimum_year = max(starting_year or int(created[:4]), 2005)
         years = list(range(minimum_year, current_year + 1))
-
         semaphore = asyncio.Semaphore(6)
 
-        async def fetch_year(year: int):
-            year_query = await build_contribution_graph_query(username, year)
+        async def fetch(query: str) -> Dict:
             async with semaphore:
-                year_response = await _execute_graphql_query_with_client(
-                    client, year_query, token
-                )
-            return year, year_response.json()
+                return await _graphql(client, query, token)
 
-        year_results = await asyncio.gather(*(fetch_year(year) for year in years))
-        return {year: data for year, data in sorted(year_results, key=lambda x: x[0])}
+        async def fetch_batch(chunk: List[int]) -> Dict[int, Optional[Dict]]:
+            try:
+                payload = await fetch(_years_query(username, chunk))
+            except GitHubRefused:
+                raise
+            except HTTPException:
+                payload = {}
+            return {year: _collection(payload, f"y{year}") for year in chunk}
+
+        async def fetch_year(year: int) -> Dict:
+            payload = await fetch(await build_contribution_graph_query(username, year))
+            collection = _collection(payload, "contributionsCollection")
+            if collection is None:
+                raise HTTPException(status_code=502, detail="GitHub API error")
+            return collection
+
+        # The first response already holds the current year.
+        found = {current_year: _collection(initial, "contributionsCollection")}
+        past = [year for year in years if year != current_year]
+        chunks = [past[i : i + YEARS_PER_QUERY] for i in range(0, len(past), YEARS_PER_QUERY)]
+        for part in await _gather_or_cancel(fetch_batch(chunk) for chunk in chunks):
+            found.update(part)
+
+        # One bad year can fail a whole batch, so ask for the missing ones alone.
+        missing = [year for year in years if found.get(year) is None]
+        found.update(zip(missing, await _gather_or_cancel(fetch_year(year) for year in missing)))
+        return {
+            year: {"data": {"user": {"createdAt": created, "contributionsCollection": found[year]}}}
+            for year in years
+        }
 
 
 def calculate_total_commits(contribution_data: Dict) -> int:

@@ -1,7 +1,5 @@
 """Cache middleware must accept collection endpoint responses."""
 
-import json
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -9,21 +7,17 @@ from fastapi.testclient import TestClient
 from core.middleware import _is_invalid_user
 
 
-def _body(payload) -> bytes:
-    return json.dumps(payload).encode("utf-8")
-
-
 def test_successful_json_array_is_not_an_invalid_user():
-    assert _is_invalid_user(200, _body([{"name": "jportal"}])) is False
+    assert _is_invalid_user(200, [{"name": "jportal"}]) is False
 
 
 def test_error_envelope_can_still_mark_an_invalid_user():
     payload = {"status": "error", "message": "User not found"}
-    assert _is_invalid_user(400, _body(payload)) is True
+    assert _is_invalid_user(400, payload) is True
 
 
 def test_404_is_always_an_invalid_user():
-    assert _is_invalid_user(404, _body([])) is True
+    assert _is_invalid_user(404, []) is True
 
 
 @pytest.mark.parametrize("complete", [True, False])
@@ -37,8 +31,8 @@ def test_repo_response_caches_only_complete_contributors(monkeypatch, complete):
     cached = {}
     calls = []
 
-    async def get_cache(key):
-        return cached.get(key)
+    async def get_cache(keys):
+        return [cached.get(key) for key in keys]
 
     async def set_cache(key, value, ttl):
         cached[key] = value
@@ -55,9 +49,9 @@ def test_repo_response_caches_only_complete_contributors(monkeypatch, complete):
             )]
 
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", get_cache)
+    monkeypatch.setattr(middleware, "get_json_many", get_cache)
     monkeypatch.setattr(middleware, "set_json", set_cache)
-    monkeypatch.setattr(middleware, "check_rate_limit", allowed)
+    monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     app = FastAPI()
     app.include_router(analytics_router)
     app.dependency_overrides[get_analytics_service] = lambda: Service()
