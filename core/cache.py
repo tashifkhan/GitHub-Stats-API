@@ -241,9 +241,16 @@ async def get_json(key):
 
 async def get_many(keys):
     result = []
-    for start in range(0, len(keys), 100):
-        chunk = keys[start:start + 100]
-        values = await command("mget", chunk)
+    chunks = [keys[start:start + 100] for start in range(0, len(keys), 100)]
+    # Each concurrent read may open its own connection, so keep them few.
+    slots = asyncio.Semaphore(4)
+
+    async def read(chunk):
+        async with slots:
+            return await command("mget", chunk)
+
+    replies = await asyncio.gather(*(read(chunk) for chunk in chunks))
+    for chunk, values in zip(chunks, replies):
         for value in values if isinstance(values, list) and len(values) == len(chunk) else [None] * len(chunk):
             try: result.append(json.loads(value) if value is not None else None)
             except (ValueError, TypeError): result.append(None)

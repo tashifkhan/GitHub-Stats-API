@@ -61,7 +61,7 @@ def test_view_year_filters_to_calendar_year():
     assert out.year == 2025
     assert [d.date for d in out.dailyContributions] == ["2025-02-12", "2025-06-10"]
     # availableYears spans the full contiguous history, newest first
-    assert out.availableYears == [2026, 2025, 2024]
+    assert out.availableYears == list(range(_utc_today().year, 2023, -1))
 
 
 def test_available_years_from_supplied_range():

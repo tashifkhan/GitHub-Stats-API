@@ -23,6 +23,7 @@ class FakeResponse:
         self.status_code = status_code
         self.headers = headers or {}
         self._payload = payload
+        self.links = {}
 
     def json(self):
         return self._payload
