@@ -100,7 +100,7 @@ def test_a_repo_without_an_owner_is_settled_without_a_read(monkeypatch, store):
     assert result.coverage == 1.0
 
 
-def pages(total, *, link=True, fail=None):
+def pages(total, *, link=True, fail=None, refusal=None):
     """GitHub's repo list for ``total`` repos, and the most calls open at once."""
     last = max(1, -(-total // 100))
     seen = {"open": 0, "most": 0, "pages": []}
@@ -110,10 +110,12 @@ def pages(total, *, link=True, fail=None):
         seen["pages"].append(page)
         seen["open"] += 1
         seen["most"] = max(seen["most"], seen["open"])
+        if refusal and page > fail:
+            await asyncio.sleep(30)  # stalled, so waiting for it would show
         await asyncio.sleep(0.02 / page)  # later pages answer first
         seen["open"] -= 1
         if page == fail:
-            return httpx.Response(502)
+            return refusal or httpx.Response(502)
         headers = {"x-ratelimit-remaining": str(5000 - page)}
         if link and page < last:
             headers["Link"] = f'<https://api.github.com/user/1/repos?per_page=100&page={last}>; rel="last"'
@@ -148,3 +150,34 @@ def test_a_failed_page_fails_the_listing():
     run, _ = pages(500, fail=3)
     with pytest.raises(HTTPException):
         asyncio.run(run())
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_nothing_is_requested_after_github_says_stop(status):
+    refusal = httpx.Response(status, headers={"retry-after": "60"}, json={"message": "slow down"})
+    run, seen = pages(1500, fail=2, refusal=refusal)
+
+    async def timed():
+        with pytest.raises(HTTPException) as error:
+            await asyncio.wait_for(run(), 2)
+        assert len(asyncio.all_tasks()) == 1  # every other page was cancelled
+        return error.value.status_code
+
+    assert asyncio.run(timed()) == 503
+    # Page 1, then the six that were already on their way.
+    assert sorted(seen["pages"]) == [1, 2, 3, 4, 5, 6, 7]
+
+
+def test_cancelling_the_listing_cancels_its_pages():
+    run, seen = pages(1500, fail=99, refusal=httpx.Response(429))
+
+    async def cancelled():
+        task = asyncio.create_task(run())
+        while len(seen["pages"]) < 3:
+            await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(asyncio.all_tasks()) == 1
+
+    asyncio.run(cancelled())

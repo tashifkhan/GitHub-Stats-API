@@ -53,10 +53,15 @@ async def list_user_repositories(
     repositories: List[Dict[str, Any]] = []
     lowest_remaining: Optional[int] = None
     slots = asyncio.Semaphore(REPOSITORY_PAGE_CONCURRENCY)
+    refused = False
 
     async def fetch(page: int) -> httpx.Response:
+        nonlocal refused
         async with slots:
-            return await client.get(
+            if refused:
+                # A page waiting for this slot can get it before it is cancelled.
+                raise asyncio.CancelledError
+            response = await client.get(
                 url,
                 params={
                     "per_page": "100",
@@ -66,11 +71,18 @@ async def list_user_repositories(
                 },
                 headers=github_headers(token),
             )
+            # Check before the slot is free, so that no page is requested after
+            # GitHub has asked us to stop.
+            try:
+                raise_for_github_status(response, username)
+            except BaseException:
+                refused = True
+                raise
+            return response
 
     def add(response: httpx.Response) -> bool:
         """Keep one page. True when it was full, so another may follow."""
         nonlocal lowest_remaining
-        raise_for_github_status(response, username)
         remaining = rate_limit_remaining(response)
         if remaining is not None:
             lowest_remaining = (
@@ -91,13 +103,18 @@ async def list_user_repositories(
     if last > 1:
         # The first page says how many there are, so the rest need not wait for
         # each other.
-        responses = await asyncio.gather(
-            *(fetch(number) for number in range(2, last + 1)), return_exceptions=True
-        )
-        for response in responses:
-            if isinstance(response, BaseException):
-                raise response
-            more = add(response)
+        tasks = [asyncio.create_task(fetch(number)) for number in range(2, last + 1)]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                if not task.cancelled() and task.exception():
+                    raise task.exception()
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for task in tasks:
+            more = add(task.result())
         page = last
     while more:
         page += 1
